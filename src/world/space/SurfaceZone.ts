@@ -28,7 +28,9 @@ import type { OrbitZone } from './OrbitZone';
 import { SeaSurface } from '../../render/Sea';
 import { MillerWave } from '../../render/MillerWave';
 import { FrozenClouds } from '../../render/FrozenClouds';
+import { RefractionGate } from '../../render/Refraction';
 import { Model } from '../../render/Assets';
+import type { PartSource } from '../region/RegionFlora';
 import { Building } from '../Building';
 import { GIANT } from './Giants';
 import { WaveRide } from './WaveRide';
@@ -49,6 +51,7 @@ import { podDecals, podHatch, setPodHatch } from './PodVisuals';
 import { RegionSurvey } from '../region/Survey';
 
 const _v = new THREE.Vector3(), _w = new THREE.Vector3(), _q = new THREE.Quaternion(), _m = new THREE.Matrix4(), _x = new THREE.Vector3(), _z = new THREE.Vector3();
+const _fw = new THREE.Vector3();
 const _up = new THREE.Vector3(0, 1, 0), _down = new THREE.Vector3(0, -1, 0), _qi = new THREE.Quaternion(), _sunZ = new THREE.Vector3();
 
 interface WorldLook { layers: TerrainLayers; ground: [number, number, number]; sea?: boolean }
@@ -134,7 +137,7 @@ const LOOK: Record<string, WorldLook> = {
   // the Asterion worlds (pink meadows and turquoise patches; dark mineral flats; marsh; silver ice), first looks
   lyravia: {
     // pink meadow soil, teal moss turf, turquoise mineral crust, red forest litter; mauve rock on the steep
-    layers: { sets: ['ly_meadow', 'ly_turf', 'ly_mineral', 'ly_litter', 'ly_rock'], tiles: [3.4, 3.0, 4.2, 3.2, 7], aux: 'none', rockSlope: [0.62, 0.86] },
+    layers: { sets: ['ly_meadow', 'ly_turf', 'ly_mineral', 'ly_litter', 'ly_rock'], tiles: [3.4, 3.0, 4.2, 3.2, 7], aux: 'none', rockSlope: [0.62, 0.86], heightBlend: 1 },
     ground: [0.62, 0.3, 0.36],
   },
   cindervale: {
@@ -243,6 +246,8 @@ export class SurfaceZone extends Zone {
   survey: RegionSurvey | null = null;
   /** the fog this world's air gives (gusts multiply it) */
   private fogBase = { d: 0, f: 0.0007 };
+  /** ice and crystal refract only while one is near the camera (the renderer draws the scene twice for it) */
+  private refr: RefractionGate | null = null;
   /** the suit's helmet lamp (L on foot) */
   helmetOn = false;
   private helmet: THREE.SpotLight | null = null;
@@ -335,7 +340,7 @@ export class SurfaceZone extends Zone {
       this.terrain?.dispose();
       this.terrain?.group.removeFromParent();
       const rw = REGION_WORLDS[id];
-      const look = rw ? { layers: { sets: rw.look.sets, tiles: rw.look.tiles, tints: rw.look.tints, aux: rw.look.rock2 ? 'rock2' : 'none', cropColor: rw.look.rock2, rockSlope: rw.look.rockSlope }, ground: rw.look.ground } as typeof LOOK.moon : LOOK[id] ?? LOOK.moon;
+      const look = rw ? { layers: { sets: rw.look.sets, tiles: rw.look.tiles, tints: rw.look.tints, aux: rw.look.rock2 ? 'rock2' : 'none', cropColor: rw.look.rock2, rockSlope: rw.look.rockSlope, heightBlend: 1 }, ground: rw.look.ground } as typeof LOOK.moon : LOOK[id] ?? LOOK.moon;
       // small bodies: the patch of ground stays within about the body's radius (the curve takes over beyond)
       let root = 65536;
       while (root > 4096 && root > 1.3 * b.R) root /= 2;
@@ -397,10 +402,10 @@ export class SurfaceZone extends Zone {
       const env = this.region = new RegionEnv(rw.map, rSite, this.sky, rw.env, this.game.renderer.spaceScene, () => asterionActivity(this.orbit.jd));
       this.root.add(env.group);
       if (rw.survey) this.survey = new RegionSurvey(this, env, rw.survey, id, () => asterionActivity(this.orbit.jd));
-      void assets.load(rw.model).then((m) => {
+      void Promise.all([assets.load(rw.model), loadCover()]).then(([m, cover]) => {
         if (this.region !== env || !this.terrain) return;
         const src = this.terrain.source;
-        env.addFlora(rw.flora, m, (x, z) => src.height(x, z), this.phys, this.game.settings.g.vegetation);
+        env.addFlora(rw.flora, withCover(m, cover), (x, z) => src.height(x, z), this.phys, this.game.settings.g.vegetation);
       });
     }
     // Lyravia's air and water (one per landing clearing)
@@ -409,10 +414,10 @@ export class SurfaceZone extends Zone {
     if (!this.ly && lySite) {
       const ly = this.ly = new LyraviaEnv(lySite, this.sky, this.game.renderer.spaceScene, () => asterionActivity(this.orbit.jd));
       this.root.add(ly.group);
-      void assets.load('lyravia_flora').then((m) => {
+      void Promise.all([assets.load('lyravia_flora'), loadCover()]).then(([m, cover]) => {
         if (this.ly !== ly || !this.terrain) return;
         const src = this.terrain.source;
-        ly.addFlora(m, (x, z) => src.height(x, z), this.phys, this.game.settings.g.vegetation);
+        ly.addFlora(withCover(m, cover), (x, z) => src.height(x, z), this.phys, this.game.settings.g.vegetation);
       });
     }
     this.sites.setWorld(id);
@@ -481,6 +486,8 @@ export class SurfaceZone extends Zone {
   override leave() {
     this.ly?.hide();
     this.region?.hide();
+    this.refr?.dispose();
+    this.refr = null;
     if (this.survey) ui.set({ field: null, gps: null });
     super.leave();
     const g = this.game;
@@ -948,8 +955,24 @@ export class SurfaceZone extends Zone {
     this.updateSun();
     this.sea?.update(dt, _v);
     if (this.wave) this.updateWave(dt);
-    this.sky.shadowFocus.copy(_v.distanceTo(this.craft.root.position) < 80 ? this.craft.root.position : g.player.pos);
-    this.sky.shadowRange = 40;
+    if (_v.distanceTo(this.craft.root.position) < 80) {
+      this.sky.shadowFocus.copy(this.craft.root.position);
+      this.sky.shadowRange = 40;
+    } else {
+      // away from the craft: the shadowed square sits ahead of the camera, over the ground in view, and reaches further on higher
+      // shadow quality (texel 4.7 cm on high, 3.1 cm on ultra)
+      const sq = g.settings.g.shadowQuality;
+      const range = sq >= 3 ? 64 : sq === 2 ? 48 : 36;
+      cam.getWorldDirection(_fw);
+      _fw.y = 0;
+      if (_fw.lengthSq() < 1e-6) _fw.set(0, 0, -1);
+      _fw.normalize();
+      this.sky.shadowFocus.copy(_v).addScaledVector(_fw, range * 0.55);
+      this.sky.shadowRange = range;
+      // the plants that can throw a shadow into that square (their shadows reach some way beyond it)
+      const fl = this.ly?.flora ?? this.region?.flora;
+      if (fl) fl.shadowR = range * 1.55 + 15;
+    }
     const ground = this.terrain ? this.terrain.source.height(_v.x, _v.z) : 0;
     this.sky.update(dt, _v, Math.max(2, _v.y - ground + 2));
     this.ly?.update(dt, _v, this.sky.sunDir.y);
@@ -965,6 +988,7 @@ export class SurfaceZone extends Zone {
     // the world's fog (thicker in a gust); other zones set their own
     this.sky.setFog(this.fogBase.d * (rg?.fogK ?? 1), this.fogBase.f, 0, REGION_WORLDS[this.body.id]?.fogSun ?? 6);
     this.life?.update(dt);
+    (this.refr ??= new RefractionGate(this.root)).update(_v);
     if (this.giant) this.lightning(dt);
     this.lights.update(_v, dt);
     this.updateHelmet();
@@ -1084,4 +1108,14 @@ export class SurfaceZone extends Zone {
     }
     return `${this.body.name} · ${L?.site ?? 'surface'}`;
   }
+}
+
+/** the Asterion worlds' ground cover (grass mats, gravel, salt, moss, ice shards round the viewer's feet); none if it fails to load */
+function loadCover(): Promise<Model | null> {
+  return assets.load('asterion_cover').catch(() => null);
+}
+
+/** a world's plant model with the ground-cover parts looked up after its own */
+function withCover(m: Model, cover: Model | null): PartSource {
+  return cover ? { part: (id: string) => m.part(id) ?? cover.part(id) } : m;
 }
